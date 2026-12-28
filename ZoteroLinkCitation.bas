@@ -567,6 +567,44 @@ Function SimpleHash(ByVal inputString As String) As String
     SimpleHash = Format$(hashValue, "000")
 End Function
 
+Private Function Hex32(ByVal value As Double) As String
+    Dim digits As String
+    Dim output As String
+    Dim i As Integer
+    Dim digit As Long
+
+    digits = "0123456789ABCDEF"
+    For i = 1 To 8
+        digit = CLng(value - Int(value / 16#) * 16#)
+        output = Mid$(digits, digit + 1, 1) & output
+        value = Int(value / 16#)
+    Next i
+    Hex32 = output
+End Function
+
+' Hash the full Unicode title into 64 bits. The previous three-digit hash used
+' Asc(), so different CJK titles of the same length could receive the same
+' bookmark name and silently replace each other's link targets.
+Private Function BookmarkHash(ByVal str As String) As String
+    Dim h1 As Double, h2 As Double
+    Dim i As Long, c As Long
+    Const Modulus As Double = 4294967296#
+
+    h1 = 5381#
+    h2 = 2166136261#
+    For i = 1 To Len(str)
+        c = UnicodeCodeUnit(Mid$(str, i, 1))
+        h1 = h1 * 131# + c
+        h1 = h1 - Int(h1 / Modulus) * Modulus
+        h2 = h2 * 65599# + c
+        h2 = h2 - Int(h2 / Modulus) * Modulus
+    Next i
+    h2 = h2 + Len(str) * 7919#
+    h2 = h2 - Int(h2 / Modulus) * Modulus
+
+    BookmarkHash = Hex32(h1) & Hex32(h2)
+End Function
+
 Private Function ConvertToBookmarkName(ByVal str As String) As String
     Dim result As String
     Dim i As Integer
@@ -585,11 +623,13 @@ Private Function ConvertToBookmarkName(ByVal str As String) As String
         result = "_" & result
     End If
 
-    ' Limit the length to 40 characters
-    If Len(result) > 40 Then
-        result = Left(result, 36)
-        result = result & "_" & SimpleHash(str)
-    End If
+    If Len(result) = 0 Then result = "_"
+
+    ' Word bookmark names are limited to 40 characters. Keep a readable prefix
+    ' and append a hash of the complete original title so distinct titles
+    ' (including CJK-only titles) always get distinct bookmark names.
+    If Len(result) > 23 Then result = Left$(result, 23)
+    result = result & "_" & BookmarkHash(str)
 
     ConvertToBookmarkName = result
 End Function
@@ -765,7 +805,214 @@ Private Sub ExtractNumberInBrackets(field As Field, ByRef citations() As Citatio
 
 End Sub
 
-' Such as [47,98,100–102]
+' AscW returns a signed 16-bit Integer in VBA. Normalize it to an unsigned
+' code unit so fullwidth punctuation and dashes compare correctly.
+Private Function UnicodeCodeUnit(ByVal ch As String) As Long
+    UnicodeCodeUnit = CLng(AscW(ch)) And &HFFFF&
+End Function
+
+' Return True for the hyphen/dash characters used in numeric citation ranges.
+' Numeric code points keep the source file ASCII-only for VBA import.
+Private Function IsNumberRangeDash(ByVal ch As String) As Boolean
+    If Len(ch) = 0 Then Exit Function
+
+    Select Case UnicodeCodeUnit(ch)
+        Case 45, 8208, 8209, 8210, 8211, 8212, 8213, 8722, 65115, 65293
+            ' - hyphen-minus, non-breaking hyphen, figure/en/em/horizontal-bar dash,
+            ' minus sign, small hyphen-minus, fullwidth hyphen-minus
+            IsNumberRangeDash = True
+    End Select
+End Function
+
+Private Function IsAsciiDigit(ByVal ch As String) As Boolean
+    If Len(ch) = 0 Then Exit Function
+    IsAsciiDigit = (UnicodeCodeUnit(ch) >= 48 And UnicodeCodeUnit(ch) <= 57)
+End Function
+
+Private Function IsAsciiLetter(ByVal ch As String) As Boolean
+    Dim c As Long
+    If Len(ch) = 0 Then Exit Function
+    c = UnicodeCodeUnit(ch)
+    IsAsciiLetter = (c >= 65 And c <= 90) Or (c >= 97 And c <= 122)
+End Function
+
+Private Function IsDateWhitespace(ByVal ch As String) As Boolean
+    If Len(ch) = 0 Then Exit Function
+    Select Case UnicodeCodeUnit(ch)
+        Case 9, 10, 13, 32, 160, 12288
+            IsDateWhitespace = True
+    End Select
+End Function
+
+Private Sub AddCitationFromJson(ByRef citations() As Citation, ByRef rangeIndex As Long, _
+        ByVal json As Object, ByVal itemIndex As Long, ByVal startChar As Long, ByVal endChar As Long)
+    Dim key As String
+    key = "CSL.citationItems(" & itemIndex & ").itemData.title"
+    If Not json.Exists(key) Then
+        Err.Raise vbObjectError + 1, "ExtractCitations", "Can not find citation CSL data"
+    End If
+
+    rangeIndex = rangeIndex + 1
+    If rangeIndex > UBound(citations) Then
+        ReDim Preserve citations(0 To rangeIndex)
+    End If
+    citations(rangeIndex).Start = startChar
+    citations(rangeIndex).End = endChar
+    citations(rangeIndex).BibPattern = RemoveHtmlTags(CStr(json.Item(key)))
+End Sub
+
+' GB/T 7714-2025 author-date uses fullwidth punctuation, for example:
+'   (author, 2020a, 2021; another author, no date) using fullwidth punctuation.
+' One group can contain several items when the same author's years are collapsed.
+' Link each year/date token separately so every item gets its own hyperlink.
+Private Sub ExtractAuthorDate2025Citations(field As Field, ByRef citations() As Citation)
+    Dim targetRange As Range
+    Set targetRange = field.Result
+
+    Dim resultText As String
+    resultText = targetRange.Text
+
+    Dim json As Object
+    Set json = ParseCSLCitationJson(field.Code)
+
+    ReDim citations(0)
+    Dim rangeIndex As Long, itemIndex As Long
+    rangeIndex = -1
+    itemIndex = 0
+
+    ' Use only the text inside the citation parentheses. ASCII punctuation is
+    ' accepted as a fallback for documents edited with an older style output.
+    Dim openPos As Long, closePos As Long
+    openPos = InStr(1, resultText, ChrW(65288)) ' fullwidth left parenthesis
+    If openPos = 0 Then openPos = InStr(1, resultText, "(")
+
+    If openPos > 0 Then
+        If Mid$(resultText, openPos, 1) = ChrW$(65288) Then
+            closePos = InStr(openPos + 1, resultText, ChrW(65289))
+        Else
+            closePos = InStr(openPos + 1, resultText, ")")
+        End If
+    End If
+
+    Dim contentStart As Long, contentEnd As Long
+    If openPos > 0 And closePos > openPos Then
+        contentStart = openPos + 1
+        contentEnd = closePos - 1
+    Else
+        contentStart = 1
+        contentEnd = Len(resultText)
+    End If
+
+    If contentEnd < contentStart Then
+        ReDim citations(-1 To -1)
+        Exit Sub
+    End If
+
+    Dim groupStart As Long, groupEnd As Long, p As Long
+    Dim dateSep As Long, dateStart As Long, dateEnd As Long
+    Dim i As Long, tokenStart As Long, tokenEnd As Long
+    Dim ch As String, code As Long
+    groupStart = contentStart
+
+    ' Include one extra iteration to finish the group at contentEnd.
+    For p = contentStart To contentEnd + 1
+        If p <= contentEnd Then
+            code = UnicodeCodeUnit(Mid$(resultText, p, 1))
+        Else
+            code = 0
+        End If
+
+        If p > contentEnd Or code = 65307 Or code = 59 Then ' fullwidth/ASCII semicolon
+            groupEnd = p - 1
+
+            If groupEnd >= groupStart Then
+                ' A group is "author, date1, date2" with a fullwidth first comma.
+                ' Find the first date separator.
+                dateSep = InStr(groupStart, resultText, ChrW(65292))
+                If dateSep = 0 Or dateSep > groupEnd Then
+                    dateSep = InStr(groupStart, resultText, ",")
+                End If
+
+                If dateSep >= groupStart And dateSep <= groupEnd Then
+                    dateStart = dateSep + 1
+                Else
+                    ' No author part (or an unexpected layout): parse the whole group.
+                    dateStart = groupStart
+                End If
+                dateEnd = groupEnd
+                i = dateStart
+
+                Do While i <= dateEnd
+                    ch = Mid$(resultText, i, 1)
+                    code = UnicodeCodeUnit(ch)
+
+                    If code = 44 Or code = 65292 Or IsDateWhitespace(ch) Then
+                        ' Skip separators and padding before the next date token.
+                        i = i + 1
+                    ElseIf IsAsciiDigit(ch) Then
+                        ' A year, optionally with a disambiguation suffix (2020a)
+                        ' and/or a date-range end (for example 2020-2021).
+                        tokenStart = i
+                        Do While i <= dateEnd And IsAsciiDigit(Mid$(resultText, i, 1))
+                            i = i + 1
+                        Loop
+                        Do While i <= dateEnd And IsAsciiLetter(Mid$(resultText, i, 1))
+                            i = i + 1
+                        Loop
+                        If i <= dateEnd And IsNumberRangeDash(Mid$(resultText, i, 1)) Then
+                            If i + 1 <= dateEnd And IsAsciiDigit(Mid$(resultText, i + 1, 1)) Then
+                                i = i + 1
+                                Do While i <= dateEnd And IsAsciiDigit(Mid$(resultText, i, 1))
+                                    i = i + 1
+                                Loop
+                                Do While i <= dateEnd And IsAsciiLetter(Mid$(resultText, i, 1))
+                                    i = i + 1
+                                Loop
+                            End If
+                        End If
+                        tokenEnd = i - 1
+
+                        Call AddCitationFromJson(citations, rangeIndex, json, itemIndex, _
+                            targetRange.Start + tokenStart - 1, targetRange.Start + tokenEnd)
+                        itemIndex = itemIndex + 1
+                    Else
+                        ' Localized no-date text (for example "n.d." in English)
+                        ' and bracketed dates are kept together as one token.
+                        tokenStart = i
+                        Do While i <= dateEnd
+                            code = UnicodeCodeUnit(Mid$(resultText, i, 1))
+                            If code = 44 Or code = 65292 Then Exit Do
+                            i = i + 1
+                        Loop
+                        tokenEnd = i - 1
+                        Do While tokenEnd >= tokenStart And IsDateWhitespace(Mid$(resultText, tokenEnd, 1))
+                            tokenEnd = tokenEnd - 1
+                        Loop
+                        Do While tokenStart <= tokenEnd And IsDateWhitespace(Mid$(resultText, tokenStart, 1))
+                            tokenStart = tokenStart + 1
+                        Loop
+
+                        If tokenEnd >= tokenStart Then
+                            Call AddCitationFromJson(citations, rangeIndex, json, itemIndex, _
+                                targetRange.Start + tokenStart - 1, targetRange.Start + tokenEnd)
+                            itemIndex = itemIndex + 1
+                        End If
+                    End If
+                Loop
+            End If
+
+            groupStart = p + 1
+        End If
+    Next p
+
+    If rangeIndex >= 0 Then
+        ReDim Preserve citations(0 To rangeIndex)
+    Else
+        ReDim citations(-1 To -1)
+    End If
+End Sub
+
+' Such as [47,98,100-102] or [1-3] or [1-3,5] with typographic dashes.
 Private Sub ExtractSerialNumberCitations(field As Field, ByRef citations() As Citation, Optional border = "")
     Dim targetRange As Range, charRange As Range
     Set targetRange = field.Result
@@ -820,10 +1067,9 @@ Private Sub ExtractSerialNumberCitations(field As Field, ByRef citations() As Ci
             startChar = charRange.Start
             citationText = currentChar
 
-        ' ChrW(8211) means the character "en dash"
-        ElseIf currentChar = "," Or currentChar = endBorder Or currentChar = ChrW(8211) Then
+        ElseIf currentChar = "," Or currentChar = endBorder Or IsNumberRangeDash(currentChar) Then
 
-            If currentChar = ChrW(8211) Then
+            If IsNumberRangeDash(currentChar) Then
                 lastNum = CLng(citationText)
             End If
 
@@ -881,6 +1127,8 @@ Private Function isSupportedStyle(ByVal style As String) As Boolean
         "molecular-plant|ieee|apa|vancouver|american-chemical-society|" & _
         "american-medical-association|nature|american-political-science-association|" & _
         "american-sociological-association|chicago-author-date|bmc-medicine|" & _
+        "china-national-standard-gb-t-7714-2025-numeric|" & _
+        "china-national-standard-gb-t-7714-2025-author-date|" & _
         "china-national-standard-gb-t-7714-2015-numeric|" & _
         "china-national-standard-gb-t-7714-2015-author-date|" & _
         "harvard-cite-them-right|elsevier-harvard|modern-language-association|" & _
@@ -896,6 +1144,9 @@ Private Sub ExtractCitations(field As Field, ByRef citations() As Citation, styl
         Case "molecular-plant", "chicago-author-date", "modern-language-association"
             Call ExtractAuthorYearCitations(field, citations, onlyYear:=False, multiRefCommaSep:=False)
 
+        Case "china-national-standard-gb-t-7714-2025-author-date"
+            Call ExtractAuthorDate2025Citations(field, citations)
+
         Case "apa", "china-national-standard-gb-t-7714-2015-author-date", _
              "american-political-science-association", "american-sociological-association", _
              "harvard-cite-them-right", "the-geological-society-of-america"
@@ -910,7 +1161,8 @@ Private Sub ExtractCitations(field As Field, ByRef citations() As Citation, styl
         Case "vancouver"
             Call ExtractSerialNumberCitations(field, citations, "()")
 
-        Case "china-national-standard-gb-t-7714-2015-numeric", "bmc-medicine", _
+        Case "china-national-standard-gb-t-7714-2015-numeric", _
+             "china-national-standard-gb-t-7714-2025-numeric", "bmc-medicine", _
              "multidisciplinary-digital-publishing-institute", _
              "acm-sig-proceedings-long-author-list", "acm-sig-proceedings"
             Call ExtractSerialNumberCitations(field, citations, "[]")
@@ -927,21 +1179,14 @@ End Sub
 ' ZoteroLinkCitation Macro
 '-------------------------------------------------------------------
 
-' Collect Zotero fields (ADDIN) from the main text, footnotes and endnotes.
+' Collect fields from the main text, footnotes and endnotes.
 ' ActiveDocument.Fields only returns the fields of the main text story.
-' Fields nested in a citation (existing links) are left out, because
-' relinking a note replaces them and would leave dead references behind.
-Private Function GetAllFields(Optional notesOnly As Boolean = False) As Collection
+Private Function GetAllFields() As Collection
     Dim result As New Collection
     Dim stories As Variant, st As Variant
     Dim sr As Range, fld As Field
 
-    If notesOnly Then
-        stories = Array(wdFootnotesStory, wdEndnotesStory)
-    Else
-        stories = Array(wdMainTextStory, wdFootnotesStory, wdEndnotesStory)
-    End If
-
+    stories = Array(wdMainTextStory, wdFootnotesStory, wdEndnotesStory)
     For Each st In stories
         Set sr = Nothing
         On Error Resume Next
@@ -949,114 +1194,12 @@ Private Function GetAllFields(Optional notesOnly As Boolean = False) As Collecti
         On Error GoTo 0
         If Not sr Is Nothing Then
             For Each fld In sr.Fields
-                If fld.Type = wdFieldAddin Then result.Add fld
+                result.Add fld
             Next fld
         End If
     Next st
 
     Set GetAllFields = result
-End Function
-
-Private Function IsNoteStory(ByVal storyType As Long) As Boolean
-    IsNoteStory = (storyType = wdFootnotesStory Or storyType = wdEndnotesStory)
-End Function
-
-' Turn links left by a previous run back into plain text, so that the citation
-' can be parsed and linked again. Unlink keeps the displayed text.
-Private Sub RemoveNoteLinks(ByVal zoteroField As Field)
-    Dim k As Long
-    Dim nested As Field
-
-    For k = zoteroField.Result.Fields.Count To 1 Step -1
-        Set nested = zoteroField.Result.Fields(k)
-        If nested.Type = wdFieldHyperlink Or nested.Type = wdFieldPageRef Then
-            nested.Locked = False
-            nested.Unlink
-        End If
-    Next k
-End Sub
-
-' Link a citation inside a footnote or endnote.
-'
-' Word does not follow HYPERLINK fields with a bookmark target when they are placed
-' in a note: a click jumps to the beginning of the document. Cross-reference fields
-' do work there, so notes get { PAGEREF bookmark \h } showing the citation text.
-' The field is locked, otherwise Word would replace that text with a page number
-' when updating fields (e.g. before printing).
-'
-' The citation is never missing from the document: the new field is inserted next to
-' it, and the old text is removed only as the very last step, after checking that the
-' field shows the same text and that the range to be removed is exactly that text.
-Private Function LinkNoteCitation(ByVal target As Range, ByVal bookmarkName As String, _
-        ByVal userTextStyle As String) As Boolean
-    Dim citationText As String
-    citationText = target.Text
-
-    ' Only handle plain text, where character positions match the text length
-    If Len(citationText) = 0 Then Exit Function
-    If target.End - target.Start <> Len(citationText) Then Exit Function
-    If Not ActiveDocument.Bookmarks.Exists(bookmarkName) Then Exit Function
-
-    Dim fontName As String, fontSize As Single, fontSuperscript As Long
-    fontName = target.Font.Name
-    fontSize = target.Font.Size
-    fontSuperscript = target.Font.Superscript
-
-    Dim trackChanges As Boolean
-    trackChanges = ActiveDocument.TrackRevisions
-
-    Dim link As Field
-    Set link = Nothing
-
-    On Error GoTo LinkFailed
-    ActiveDocument.TrackRevisions = False
-
-    ' A collapsed range: the field is inserted before the citation, replacing nothing
-    Dim insertAt As Range
-    Set insertAt = target.Duplicate
-    insertAt.Collapse wdCollapseStart
-    Set link = insertAt.Fields.Add(Range:=insertAt, Type:=wdFieldPageRef, _
-        Text:=bookmarkName & " \h", PreserveFormatting:=False)
-
-    link.Result.Text = citationText
-    link.Locked = True
-
-    If userTextStyle <> "" Then
-        link.Result.Style = ActiveDocument.Styles(userTextStyle)
-    Else
-        ' Same look as the links created by Hyperlinks.Add
-        link.Result.Style = ActiveDocument.Styles(wdStyleHyperlink)
-        With link.Result.Font
-            If fontName <> "" And .Name <> fontName Then .Name = fontName
-            If fontSize <> wdUndefined And .Size <> fontSize Then .Size = fontSize
-            If fontSuperscript <> wdUndefined And .Superscript <> fontSuperscript Then .Superscript = fontSuperscript
-        End With
-    End If
-
-    ' The old text now follows the end mark of the new field
-    Dim oldText As Range
-    Set oldText = link.Result.Duplicate
-    oldText.SetRange link.Result.End + 1, link.Result.End + 1 + Len(citationText)
-
-    If link.Result.Text = citationText And oldText.Text = citationText Then
-        ' From here on the field may hold the only copy of the text, so never undo it
-        Set link = Nothing
-        oldText.Text = ""
-        LinkNoteCitation = True
-    End If
-
-CleanUp:
-    ' If linking failed, remove only the new field: the original citation is still in place
-    On Error Resume Next
-    If Not link Is Nothing Then
-        link.Locked = False
-        link.Delete
-    End If
-    ActiveDocument.TrackRevisions = trackChanges
-    Exit Function
-
-LinkFailed:
-    Resume CleanUp
 End Function
 
 Public Sub ZoteroLinkCitationWithinSelection()
@@ -1070,7 +1213,7 @@ Public Sub ZoteroLinkCitationWithinSelection()
         Dim fld As Field
 
         For Each fld In Selection.Fields
-            If fld.Type = wdFieldAddin Then targetFields.Add fld
+            targetFields.Add fld
         Next fld
 
         Call ZoteroLinkCitation(targetFields, False, False)
@@ -1118,22 +1261,6 @@ Public Sub ZoteroLinkCitationAllNoPrompt()
     Application.ScreenUpdating = True
 End Sub
 
-' Link (or relink) only the citations in footnotes and endnotes.
-' The text of the main document is not modified, so it is safe to run on an already linked document.
-Public Sub ZoteroLinkCitationNotes()
-    Dim originalRng As Range
-    Set originalRng = Selection.Range
-
-    Application.ScreenUpdating = False
-
-    Call ZoteroLinkCitation(GetAllFields(notesOnly:=True), False)
-
-    ActiveWindow.ScrollIntoView originalRng, True
-    originalRng.Select
-
-    Application.ScreenUpdating = True
-End Sub
-
 Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = False, Optional notify As Boolean = True)
     ' Do not support Bookmark-type citations
     Dim prefs As Object
@@ -1152,6 +1279,26 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
         MsgBox "The current citation style is not yet supported: " & styleId, vbCritical, "Error"
         Exit Sub
     End If
+
+    ' Linking edits bookmark targets inside the Zotero fields. Running the macro
+    ' again on an already-linked document can invalidate those targets, so refuse
+    ' before making any changes and let the user work from a clean copy.
+    Dim existingHp As Hyperlink
+    For Each existingHp In ActiveDocument.Hyperlinks
+        If Len(existingHp.SubAddress) > 0 Then
+            ' Word also lists automatic table-of-contents links here. Only
+            ' non-TOC internal links indicate that citation links already exist.
+            If InStr(1, existingHp.SubAddress, "_RefToc", vbTextCompare) <> 1 And _
+               InStr(1, existingHp.SubAddress, "_Toc", vbTextCompare) <> 1 Then
+                MsgBox "This document already contains internal hyperlinks." & vbCrLf & vbCrLf & _
+                    "To protect existing links, the macro made no changes. " & _
+                    "Please run it on an unlinked copy of the document. " & _
+                    "If a previous run left broken links, restore a backup first.", _
+                    vbExclamation, "No changes made"
+                Exit Sub
+            End If
+        End If
+    Next existingHp
 
     Dim userTextStyle As String
 
@@ -1183,7 +1330,6 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
     ' Iterate through all fields in the document
     Dim aField As Field, iCount As Integer
-    Dim inNote As Boolean, failedNotes As Integer
     For Each aField In targetFields
         ' Check if the field is a Zotero citation
         If aField.Type = wdFieldAddin Then
@@ -1206,9 +1352,6 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
                     Application.ScreenUpdating = False
                 End If
-
-                inNote = IsNoteStory(aField.Result.StoryType)
-                If inNote Then Call RemoveNoteLinks(aField)
 
                 Dim cit As Citation, cits() As Citation
                 Call ExtractCitations(aField, cits, styleId)
@@ -1255,12 +1398,18 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
                     ' Check if the text was found
                     If rngBibliography.Find.Found Then
-                        ' Create a new range object to represent the found paragraph
+                        ' Bookmark the matched title, not its whole paragraph. A paragraph
+                        ' range can include hidden field codes or touch a field-result
+                        ' boundary, which makes Word expand the bookmark to the entire
+                        ' bibliography field (notably for author-date first/last entries).
                         Dim rngFound As Range
-                        Set rngFound = rngBibliography.Paragraphs(1).Range
-                        ' Ensure that the Range does not extend to the end of the bibliography field
-                        rngFound.End = rngFound.End - 1
-                        ' Add a bookmark to the found range
+                        Set rngFound = rngBibliography.Duplicate
+                        ' Leave one character at each end so the range is strictly
+                        ' inside the field result, even for the first/last entry.
+                        If rngFound.End - rngFound.Start > 2 Then
+                            rngFound.Start = rngFound.Start + 1
+                            rngFound.End = rngFound.End - 1
+                        End If
                         ActiveDocument.Bookmarks.Add Range:=rngFound, Name:=titleAnchor
                     Else
                         If notify Then
@@ -1276,35 +1425,24 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
                         End If
                     End If
 
-                    ' Hyperlinks to bookmarks do not work inside notes, see LinkNoteCitation
-                    If inNote Then
-                        If LinkNoteCitation(ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Range, _
-                                titleAnchor, userTextStyle) Then
-                            iCount = iCount + 1
-                        Else
-                            failedNotes = failedNotes + 1
-                        End If
-                        GoTo SkipToNextCitation
-                    End If
-
                     ' Create hyperlink according to temporary bookmark
                     Dim hp As Hyperlink
                     Set hp = ActiveDocument.Hyperlinks.Add( _
                         Anchor:=ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Range, _
                         SubAddress:=titleAnchor, ScreenTip:="")
 
-                    ' Apply text style to the hyperlink
+                    ' Apply a user-selected style if provided. Otherwise override the
+                    ' Hyperlink style's blue font with black while keeping its underline.
                     If userTextStyle <> "" Then
                         hp.Range.style = ActiveDocument.Styles(userTextStyle)
+                    Else
+                        hp.Range.Font.Color = wdColorBlack
                     End If
 
                     iCount = iCount + 1
 
                 SkipToNextCitation:
-                    ' The bookmark may already be gone together with the text it covered
-                    If ActiveDocument.Bookmarks.Exists("ZoteroLinkCitationTempBookmark" & i) Then
-                        ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Delete
-                    End If
+                    ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Delete
 
                 Next i
 
@@ -1314,14 +1452,6 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
 ExitTheMacro:
 
-    If notify Then
-        Dim summary As String
-        summary = "Linked " & iCount & " Zotero citations."
-        If failedNotes > 0 Then
-            summary = summary & vbCrLf & vbCrLf & failedNotes & _
-                " citation(s) in notes could not be linked. Their text was left unchanged."
-        End If
-        MsgBox summary, vbInformation, "Finish"
-    End If
+    If notify Then MsgBox "Linked " & iCount & " Zotero citations.", vbInformation, "Finish"
 
 End Sub

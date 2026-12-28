@@ -927,14 +927,21 @@ End Sub
 ' ZoteroLinkCitation Macro
 '-------------------------------------------------------------------
 
-' Collect fields from the main text, footnotes and endnotes.
+' Collect Zotero fields (ADDIN) from the main text, footnotes and endnotes.
 ' ActiveDocument.Fields only returns the fields of the main text story.
-Private Function GetAllFields() As Collection
+' Fields nested in a citation (existing links) are left out, because
+' relinking a note replaces them and would leave dead references behind.
+Private Function GetAllFields(Optional notesOnly As Boolean = False) As Collection
     Dim result As New Collection
     Dim stories As Variant, st As Variant
     Dim sr As Range, fld As Field
 
-    stories = Array(wdMainTextStory, wdFootnotesStory, wdEndnotesStory)
+    If notesOnly Then
+        stories = Array(wdFootnotesStory, wdEndnotesStory)
+    Else
+        stories = Array(wdMainTextStory, wdFootnotesStory, wdEndnotesStory)
+    End If
+
     For Each st In stories
         Set sr = Nothing
         On Error Resume Next
@@ -942,12 +949,114 @@ Private Function GetAllFields() As Collection
         On Error GoTo 0
         If Not sr Is Nothing Then
             For Each fld In sr.Fields
-                result.Add fld
+                If fld.Type = wdFieldAddin Then result.Add fld
             Next fld
         End If
     Next st
 
     Set GetAllFields = result
+End Function
+
+Private Function IsNoteStory(ByVal storyType As Long) As Boolean
+    IsNoteStory = (storyType = wdFootnotesStory Or storyType = wdEndnotesStory)
+End Function
+
+' Turn links left by a previous run back into plain text, so that the citation
+' can be parsed and linked again. Unlink keeps the displayed text.
+Private Sub RemoveNoteLinks(ByVal zoteroField As Field)
+    Dim k As Long
+    Dim nested As Field
+
+    For k = zoteroField.Result.Fields.Count To 1 Step -1
+        Set nested = zoteroField.Result.Fields(k)
+        If nested.Type = wdFieldHyperlink Or nested.Type = wdFieldPageRef Then
+            nested.Locked = False
+            nested.Unlink
+        End If
+    Next k
+End Sub
+
+' Link a citation inside a footnote or endnote.
+'
+' Word does not follow HYPERLINK fields with a bookmark target when they are placed
+' in a note: a click jumps to the beginning of the document. Cross-reference fields
+' do work there, so notes get { PAGEREF bookmark \h } showing the citation text.
+' The field is locked, otherwise Word would replace that text with a page number
+' when updating fields (e.g. before printing).
+'
+' The citation is never missing from the document: the new field is inserted next to
+' it, and the old text is removed only as the very last step, after checking that the
+' field shows the same text and that the range to be removed is exactly that text.
+Private Function LinkNoteCitation(ByVal target As Range, ByVal bookmarkName As String, _
+        ByVal userTextStyle As String) As Boolean
+    Dim citationText As String
+    citationText = target.Text
+
+    ' Only handle plain text, where character positions match the text length
+    If Len(citationText) = 0 Then Exit Function
+    If target.End - target.Start <> Len(citationText) Then Exit Function
+    If Not ActiveDocument.Bookmarks.Exists(bookmarkName) Then Exit Function
+
+    Dim fontName As String, fontSize As Single, fontSuperscript As Long
+    fontName = target.Font.Name
+    fontSize = target.Font.Size
+    fontSuperscript = target.Font.Superscript
+
+    Dim trackChanges As Boolean
+    trackChanges = ActiveDocument.TrackRevisions
+
+    Dim link As Field
+    Set link = Nothing
+
+    On Error GoTo LinkFailed
+    ActiveDocument.TrackRevisions = False
+
+    ' A collapsed range: the field is inserted before the citation, replacing nothing
+    Dim insertAt As Range
+    Set insertAt = target.Duplicate
+    insertAt.Collapse wdCollapseStart
+    Set link = insertAt.Fields.Add(Range:=insertAt, Type:=wdFieldPageRef, _
+        Text:=bookmarkName & " \h", PreserveFormatting:=False)
+
+    link.Result.Text = citationText
+    link.Locked = True
+
+    If userTextStyle <> "" Then
+        link.Result.Style = ActiveDocument.Styles(userTextStyle)
+    Else
+        ' Same look as the links created by Hyperlinks.Add
+        link.Result.Style = ActiveDocument.Styles(wdStyleHyperlink)
+        With link.Result.Font
+            If fontName <> "" And .Name <> fontName Then .Name = fontName
+            If fontSize <> wdUndefined And .Size <> fontSize Then .Size = fontSize
+            If fontSuperscript <> wdUndefined And .Superscript <> fontSuperscript Then .Superscript = fontSuperscript
+        End With
+    End If
+
+    ' The old text now follows the end mark of the new field
+    Dim oldText As Range
+    Set oldText = link.Result.Duplicate
+    oldText.SetRange link.Result.End + 1, link.Result.End + 1 + Len(citationText)
+
+    If link.Result.Text = citationText And oldText.Text = citationText Then
+        ' From here on the field may hold the only copy of the text, so never undo it
+        Set link = Nothing
+        oldText.Text = ""
+        LinkNoteCitation = True
+    End If
+
+CleanUp:
+    ' If linking failed, remove only the new field: the original citation is still in place
+    On Error Resume Next
+    If Not link Is Nothing Then
+        link.Locked = False
+        link.Delete
+    End If
+    ActiveDocument.TrackRevisions = trackChanges
+    Exit Function
+
+LinkFailed:
+    Resume CleanUp
 End Function
 
 Public Sub ZoteroLinkCitationWithinSelection()
@@ -961,7 +1070,7 @@ Public Sub ZoteroLinkCitationWithinSelection()
         Dim fld As Field
 
         For Each fld In Selection.Fields
-            targetFields.Add fld
+            If fld.Type = wdFieldAddin Then targetFields.Add fld
         Next fld
 
         Call ZoteroLinkCitation(targetFields, False, False)
@@ -1002,6 +1111,22 @@ Public Sub ZoteroLinkCitationAllNoPrompt()
     Application.ScreenUpdating = False
 
     Call ZoteroLinkCitation(GetAllFields(), False, False)
+
+    ActiveWindow.ScrollIntoView originalRng, True
+    originalRng.Select
+
+    Application.ScreenUpdating = True
+End Sub
+
+' Link (or relink) only the citations in footnotes and endnotes.
+' The text of the main document is not modified, so it is safe to run on an already linked document.
+Public Sub ZoteroLinkCitationNotes()
+    Dim originalRng As Range
+    Set originalRng = Selection.Range
+
+    Application.ScreenUpdating = False
+
+    Call ZoteroLinkCitation(GetAllFields(notesOnly:=True), False)
 
     ActiveWindow.ScrollIntoView originalRng, True
     originalRng.Select
@@ -1058,6 +1183,7 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
     ' Iterate through all fields in the document
     Dim aField As Field, iCount As Integer
+    Dim inNote As Boolean, failedNotes As Integer
     For Each aField In targetFields
         ' Check if the field is a Zotero citation
         If aField.Type = wdFieldAddin Then
@@ -1080,6 +1206,9 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
                     Application.ScreenUpdating = False
                 End If
+
+                inNote = IsNoteStory(aField.Result.StoryType)
+                If inNote Then Call RemoveNoteLinks(aField)
 
                 Dim cit As Citation, cits() As Citation
                 Call ExtractCitations(aField, cits, styleId)
@@ -1147,6 +1276,17 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
                         End If
                     End If
 
+                    ' Hyperlinks to bookmarks do not work inside notes, see LinkNoteCitation
+                    If inNote Then
+                        If LinkNoteCitation(ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Range, _
+                                titleAnchor, userTextStyle) Then
+                            iCount = iCount + 1
+                        Else
+                            failedNotes = failedNotes + 1
+                        End If
+                        GoTo SkipToNextCitation
+                    End If
+
                     ' Create hyperlink according to temporary bookmark
                     Dim hp As Hyperlink
                     Set hp = ActiveDocument.Hyperlinks.Add( _
@@ -1161,7 +1301,10 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
                     iCount = iCount + 1
 
                 SkipToNextCitation:
-                    ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Delete
+                    ' The bookmark may already be gone together with the text it covered
+                    If ActiveDocument.Bookmarks.Exists("ZoteroLinkCitationTempBookmark" & i) Then
+                        ActiveDocument.Bookmarks("ZoteroLinkCitationTempBookmark" & i).Delete
+                    End If
 
                 Next i
 
@@ -1171,6 +1314,14 @@ Private Sub ZoteroLinkCitation(targetFields, Optional debugging As Boolean = Fal
 
 ExitTheMacro:
 
-    If notify Then MsgBox "Linked " & iCount & " Zotero citations.", vbInformation, "Finish"
+    If notify Then
+        Dim summary As String
+        summary = "Linked " & iCount & " Zotero citations."
+        If failedNotes > 0 Then
+            summary = summary & vbCrLf & vbCrLf & failedNotes & _
+                " citation(s) in notes could not be linked. Their text was left unchanged."
+        End If
+        MsgBox summary, vbInformation, "Finish"
+    End If
 
 End Sub
